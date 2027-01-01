@@ -1,5 +1,4 @@
 import base64
-import html
 import json
 import re
 import xml.etree.ElementTree as ET
@@ -8,6 +7,7 @@ from urllib.parse import urlparse
 import pandas as pd
 import requests
 import streamlit as st
+import yt_dlp
 
 st.set_page_config(page_title="Edit kenh_yt.json", page_icon="📺", layout="wide")
 
@@ -66,16 +66,23 @@ def yt_get(url):
     return r.text
 
 
-def first_match(patterns, text):
-    for p in patterns:
-        m = re.search(p, text)
-        if m:
-            return m.group(1)
-    return None
+def ydl_info(url):
+    opts = {
+        "quiet": True,
+        "no_warnings": True,
+        "skip_download": True,
+        "extract_flat": "in_playlist",
+        "playlist_items": "0",  # chỉ lấy thông tin kênh, không duyệt video
+        "noplaylist": True,
+        "ignore_no_formats_error": True,
+        "socket_timeout": 20,
+    }
+    with yt_dlp.YoutubeDL(opts) as ydl:
+        return ydl.extract_info(url, download=False)
 
 
 def channel_from_url(url):
-    """Trả về (tên kênh, id kênh) từ link kênh, video, @handle hoặc ID."""
+    """Trả về (tên kênh, id kênh) từ link kênh, video, playlist, @handle hoặc ID."""
     url = url.strip()
     if re.fullmatch(r"UC[\w-]{22}", url):
         url = f"https://www.youtube.com/channel/{url}"
@@ -88,24 +95,23 @@ def channel_from_url(url):
     if not (host in ("youtu.be", "youtube.com") or host.endswith(".youtube.com")):
         raise ValueError("Đây không phải link YouTube.")
 
-    cid = first_match([r"/channel/(UC[\w-]{22})"], url)
-    if not cid:
-        page = yt_get(url)
-        is_video = host == "youtu.be" or re.search(r"/(watch|shorts/|live/)", url)
-        if is_video:
-            patterns = [r'"videoDetails":\{.*?"channelId":"(UC[\w-]{22})"']
-        else:
-            patterns = [
-                r'<link rel="canonical" href="https://www\.youtube\.com/channel/(UC[\w-]{22})"',
-                r'"externalId":"(UC[\w-]{22})"',
-            ]
-        cid = first_match(patterns, page)
-    if not cid:
-        raise ValueError("Không tìm thấy ID kênh trong link này.")
+    try:
+        try:
+            info = ydl_info(url)
+        except yt_dlp.utils.DownloadError:
+            # Video bị chặn bot: hỏi oEmbed để lấy link kênh rồi thử lại
+            r = requests.get("https://www.youtube.com/oembed",
+                             params={"url": url, "format": "json"}, timeout=20)
+            if not r.ok:
+                raise
+            info = ydl_info(r.json()["author_url"])
+    except yt_dlp.utils.DownloadError as e:
+        raise ValueError(f"yt-dlp không đọc được link: {e}") from e
 
-    page = yt_get(f"https://www.youtube.com/channel/{cid}")
-    name = first_match([r'<meta property="og:title" content="([^"]*)"'], page)
-    return html.unescape(name or cid), cid
+    cid = info.get("channel_id")
+    if not cid or not re.fullmatch(r"UC[\w-]{22}", cid):
+        raise ValueError("Không tìm thấy ID kênh trong link này.")
+    return info.get("channel") or info.get("uploader") or cid, cid
 
 
 def latest_videos(cid, limit=5):
@@ -285,4 +291,3 @@ if st.button("Tải lại từ GitHub (bỏ thay đổi chưa lưu)"):
         st.rerun()
     except (requests.RequestException, ValueError, KeyError) as e:
         st.error(f"Không tải lại được: {e}")
-        
